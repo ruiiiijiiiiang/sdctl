@@ -1,6 +1,6 @@
 use ratatui::style::Color;
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr, VariantNames};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnitEditMode {
@@ -425,7 +425,7 @@ impl UnitEnablementState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     fn unit(
         load_state: UnitLoadState,

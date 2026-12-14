@@ -314,7 +314,7 @@ pub fn filter_menu_area(
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use crate::{
         app::state::context::App,

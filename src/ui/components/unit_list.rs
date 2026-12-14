@@ -613,7 +613,7 @@ mod tests {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, widgets::Widget};
     use tokio::sync::mpsc;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use crate::models::{UnitAction, UnitActiveState, UnitInfo, UnitType};
 

@@ -8,10 +8,7 @@ use std::{
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 use zbus::{
-    Connection, Result as ZbusResult,
-    proxy::CacheProperties,
-    zvariant::{Type, Value},
-    {proxy, zvariant::OwnedObjectPath},
+    Connection, OwnedObjectPath, Result as ZbusResult, Type, Variant, proxy, proxy::CacheProperties,
 };
 
 use crate::models::{
@@ -96,8 +93,8 @@ trait SystemdManager {
         &self,
         name: &str,
         mode: &str,
-        properties: Vec<(&str, Value<'_>)>,
-        aux: Vec<(&str, Vec<(&str, Value<'_>)>)>,
+        properties: Vec<(&str, Variant<'_>)>,
+        aux: Vec<(&str, Vec<(&str, Variant<'_>)>)>,
     ) -> ZbusResult<OwnedObjectPath>;
 }
 
@@ -132,7 +129,6 @@ pub async fn get_unit_fragment_path(unit_path: &OwnedObjectPath, scope: &str) ->
 
     let unit = SystemdUnitProxy::builder(&connection)
         .path(unit_path.clone())
-        .map_err(|e| Error::other(format!("Proxy builder failed: {e}")))?
         .build()
         .await
         .map_err(|e| Error::other(format!("Proxy build failed: {e}")))?;
@@ -247,7 +243,7 @@ pub async fn fetch_units_from_scope<F: Future<Output = bool> + Send>(
 
 async fn unit_can_reload(connection: &Connection, unit_path: &OwnedObjectPath) -> ZbusResult<bool> {
     SystemdUnitProxy::builder(connection)
-        .path(unit_path.clone())?
+        .path(unit_path.clone())
         .cache_properties(CacheProperties::No)
         .build()
         .await?

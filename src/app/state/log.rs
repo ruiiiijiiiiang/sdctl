@@ -235,7 +235,7 @@ impl App {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use crate::models::{UnitActiveState, UnitEnablementState, UnitInfo, UnitLoadState, UnitScope};
 

@@ -118,7 +118,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use tokio::sync::mpsc;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use crate::{
         app::state::context::App,
