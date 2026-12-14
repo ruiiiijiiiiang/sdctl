@@ -2,13 +2,14 @@ use std::{
     collections::HashMap,
     io::{Error, Result},
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 use zbus::{
     Connection, Result as ZbusResult,
+    proxy::CacheProperties,
     zvariant::{Type, Value},
     {proxy, zvariant::OwnedObjectPath},
 };
@@ -41,11 +42,14 @@ struct EnablementInfo {
 type UnitFileState = (String, String);
 type UnitFileChange = (String, String, String);
 type UnitFileChanges = Vec<UnitFileChange>;
-type EnablementCacheMap = HashMap<(String, String), EnablementInfo>;
-type CanReloadCacheMap = HashMap<(String, String), bool>;
+#[derive(Default)]
+struct UnitMetadataCache {
+    generation: u64,
+    enablement: HashMap<(UnitScope, String), EnablementInfo>,
+    can_reload: HashMap<(UnitScope, OwnedObjectPath), bool>,
+}
 
-static ENABLEMENT_STATE_CACHE: OnceLock<Mutex<EnablementCacheMap>> = OnceLock::new();
-static CAN_RELOAD_CACHE: OnceLock<Mutex<CanReloadCacheMap>> = OnceLock::new();
+static UNIT_METADATA_CACHE: OnceLock<Mutex<UnitMetadataCache>> = OnceLock::new();
 
 #[proxy(
     interface = "org.freedesktop.systemd1.Manager",
@@ -138,22 +142,14 @@ pub async fn get_unit_fragment_path(unit_path: &OwnedObjectPath, scope: &str) ->
         .map_err(|e| Error::other(format!("Failed to get FragmentPath: {e}")))
 }
 
-pub async fn fetch_all_units() -> Result<Vec<UnitInfo>> {
-    let mut all_units = Vec::new();
-    if let Ok(system_units) = fetch_units_from_scope("global").await {
-        all_units.extend(system_units);
-    }
-    if let Ok(session_units) = fetch_units_from_scope("session").await {
-        all_units.extend(session_units);
-    }
-    Ok(all_units)
-}
-
-async fn fetch_units_from_scope(scope: &str) -> Result<Vec<UnitInfo>> {
-    let connection = if scope == "session" {
-        Connection::session().await
-    } else {
-        Connection::system().await
+pub async fn fetch_units_from_scope<F: Future<Output = bool> + Send>(
+    scope: UnitScope,
+    publish: impl Fn(Vec<UnitInfo>, bool) -> F,
+) -> Result<()> {
+    let generation = unit_metadata_cache().generation;
+    let connection = match scope {
+        UnitScope::Session => Connection::session().await,
+        UnitScope::Global => Connection::system().await,
     }
     .map_err(|e| Error::other(format!("D-Bus connect failed: {e}")))?;
 
@@ -161,28 +157,18 @@ async fn fetch_units_from_scope(scope: &str) -> Result<Vec<UnitInfo>> {
         .await
         .map_err(|e| Error::other(format!("Proxy create failed: {e}")))?;
 
-    let units_raw = manager
+    let mut units: Vec<_> = manager
         .list_units()
         .await
-        .map_err(|e| Error::other(format!("list_units failed: {e}")))?;
-    let unit_file_states = build_unit_file_state_map(
-        manager
-            .list_unit_files()
-            .await
-            .map_err(|e| Error::other(format!("list_unit_files failed: {e}")))?,
-    );
-
-    let scope_name = scope.to_string();
-    let units = stream::iter(units_raw.into_iter().map(|unit| {
-        let manager = &manager;
-        let unit_file_states = &unit_file_states;
-        let connection = &connection;
-        let scope = scope_name.clone();
-        async move {
-            let info =
-                resolve_enablement_state(manager, &scope, &unit.name, unit_file_states).await;
-            let can_reload = resolve_can_reload(&scope, &unit.name, connection, &unit.path).await;
-            let scope = scope.parse::<UnitScope>().unwrap_or(UnitScope::Global);
+        .map_err(|e| Error::other(format!("list_units failed: {e}")))?
+        .into_iter()
+        .map(|unit| {
+            let active_state = unit
+                .active_state
+                .parse()
+                .unwrap_or(UnitActiveState::Unknown);
+            let can_reload = active_state == UnitActiveState::Active
+                && cached_reloadability(scope, &unit.path).unwrap_or(false);
             UnitInfo {
                 name: unit.name,
                 description: unit.description,
@@ -191,53 +177,111 @@ async fn fetch_units_from_scope(scope: &str) -> Result<Vec<UnitInfo>> {
                     .load_state
                     .parse::<UnitLoadState>()
                     .unwrap_or(UnitLoadState::Unknown),
-                active_state: unit
-                    .active_state
-                    .parse::<UnitActiveState>()
-                    .unwrap_or(UnitActiveState::Unknown),
-                enablement_state: info
-                    .state
-                    .parse::<UnitEnablementState>()
-                    .unwrap_or(UnitEnablementState::Unknown),
+                active_state,
+                enablement_state: UnitEnablementState::Unknown,
                 can_reload,
                 sub_state: unit.sub_state,
                 path: unit.path,
-                fragment_path: info.path,
+                fragment_path: String::new(),
             }
+        })
+        .collect();
+
+    if !publish(units.clone(), false).await || units.is_empty() {
+        return Ok(());
+    }
+
+    let unit_file_states = manager
+        .list_unit_files()
+        .await
+        .map(build_unit_file_state_map);
+    if let Ok(unit_file_states) = unit_file_states {
+        units = stream::iter(units.into_iter().map(|mut unit| {
+            let manager = &manager;
+            let unit_file_states = &unit_file_states;
+            async move {
+                let info = resolve_enablement_state(
+                    manager,
+                    scope,
+                    &unit.name,
+                    unit_file_states,
+                    generation,
+                )
+                .await;
+                unit.enablement_state = info.state.parse().unwrap_or(UnitEnablementState::Unknown);
+                unit.fragment_path = info.path;
+                unit
+            }
+        }))
+        .buffered(10)
+        .collect()
+        .await;
+
+        if !publish(units.clone(), true).await {
+            return Ok(());
+        }
+    }
+
+    let units: Vec<_> = stream::iter(units.into_iter().map(|mut unit| {
+        let connection = &connection;
+        async move {
+            let previous = unit.can_reload;
+            if unit.active_state == UnitActiveState::Active {
+                unit.can_reload =
+                    resolve_can_reload(scope, connection, &unit.path, generation).await;
+            }
+            let changed = unit.can_reload != previous;
+            (unit, changed)
         }
     }))
-    .buffer_unordered(10)
-    .collect::<Vec<_>>()
+    .buffered(10)
+    .collect()
     .await;
 
-    Ok(units)
+    if units.iter().any(|(_, changed)| *changed) {
+        publish(units.into_iter().map(|(unit, _)| unit).collect(), false).await;
+    }
+
+    Ok(())
 }
 
-async fn unit_can_reload(connection: &Connection, unit_path: &OwnedObjectPath) -> bool {
-    let Ok(builder) = SystemdUnitProxy::builder(connection).path(unit_path.clone()) else {
-        return false;
-    };
-
-    let Ok(unit) = builder.build().await else {
-        return false;
-    };
-
-    unit.can_reload().await.unwrap_or(false)
+async fn unit_can_reload(connection: &Connection, unit_path: &OwnedObjectPath) -> ZbusResult<bool> {
+    SystemdUnitProxy::builder(connection)
+        .path(unit_path.clone())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?
+        .can_reload()
+        .await
 }
 
 async fn resolve_can_reload(
-    scope: &str,
-    unit_name: &str,
+    scope: UnitScope,
     connection: &Connection,
     unit_path: &OwnedObjectPath,
+    generation: u64,
 ) -> bool {
-    if let Some(can_reload) = get_cached_can_reload(scope, unit_name) {
+    if let Some(can_reload) = cached_reloadability(scope, unit_path) {
         return can_reload;
     }
 
-    let can_reload = unit_can_reload(connection, unit_path).await;
-    cache_can_reload(scope, unit_name, can_reload);
+    let Ok(can_reload) = unit_can_reload(connection, unit_path).await else {
+        return false;
+    };
+    let mut cache = unit_metadata_cache();
+    if cache.generation == generation {
+        cache
+            .can_reload
+            .insert((scope, unit_path.clone()), can_reload);
+    }
     can_reload
+}
+
+fn cached_reloadability(scope: UnitScope, unit_path: &OwnedObjectPath) -> Option<bool> {
+    unit_metadata_cache()
+        .can_reload
+        .get(&(scope, unit_path.clone()))
+        .copied()
 }
 
 pub async fn perform_unit_action(
@@ -349,9 +393,10 @@ fn template_unit_name(unit_name: &str) -> Option<String> {
 
 async fn resolve_enablement_state(
     manager: &SystemdManagerProxy<'_>,
-    scope: &str,
+    scope: UnitScope,
     unit_name: &str,
     unit_file_states: &HashMap<String, EnablementInfo>,
+    generation: u64,
 ) -> EnablementInfo {
     if let Some(res) = resolve_cached_enablement_state(scope, unit_name, unit_file_states) {
         return res;
@@ -366,12 +411,17 @@ async fn resolve_enablement_state(
         state,
         path: String::new(),
     };
-    cache_enablement_state(scope, unit_name, res.clone());
+    let mut cache = unit_metadata_cache();
+    if cache.generation == generation {
+        cache
+            .enablement
+            .insert((scope, unit_name.to_string()), res.clone());
+    }
     res
 }
 
 fn resolve_cached_enablement_state(
-    scope: &str,
+    scope: UnitScope,
     unit_name: &str,
     unit_file_states: &HashMap<String, EnablementInfo>,
 ) -> Option<EnablementInfo> {
@@ -389,68 +439,24 @@ fn resolve_cached_enablement_state(
         });
     }
 
-    get_cached_enablement_state(scope, unit_name)
-}
-
-// Enablement state has to be fetched individually for each unit.
-// Use a cache to avoid resolving them during each refresh.
-fn enablement_state_cache() -> &'static Mutex<EnablementCacheMap> {
-    ENABLEMENT_STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_enablement_state(scope: &str, unit_name: &str, info: EnablementInfo) {
-    let mut cache = enablement_state_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert((scope.to_string(), unit_name.to_string()), info);
-}
-
-fn get_cached_enablement_state(scope: &str, unit_name: &str) -> Option<EnablementInfo> {
-    let cache = enablement_state_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache
-        .get(&(scope.to_string(), unit_name.to_string()))
+    unit_metadata_cache()
+        .enablement
+        .get(&(scope, unit_name.to_string()))
         .cloned()
 }
 
-fn clear_enablement_state_cache() {
-    let mut cache = enablement_state_cache()
+fn unit_metadata_cache() -> MutexGuard<'static, UnitMetadataCache> {
+    UNIT_METADATA_CACHE
+        .get_or_init(|| Mutex::new(UnitMetadataCache::default()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.clear();
-}
-
-fn can_reload_cache() -> &'static Mutex<CanReloadCacheMap> {
-    CAN_RELOAD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_can_reload(scope: &str, unit_name: &str, can_reload: bool) {
-    let mut cache = can_reload_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert((scope.to_string(), unit_name.to_string()), can_reload);
-}
-
-fn get_cached_can_reload(scope: &str, unit_name: &str) -> Option<bool> {
-    let cache = can_reload_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache
-        .get(&(scope.to_string(), unit_name.to_string()))
-        .copied()
-}
-
-fn clear_can_reload_cache() {
-    let mut cache = can_reload_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.clear();
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn clear_unit_metadata_cache() {
-    clear_enablement_state_cache();
-    clear_can_reload_cache();
+    let mut cache = unit_metadata_cache();
+    cache.generation += 1;
+    cache.enablement.clear();
+    cache.can_reload.clear();
 }
 
 #[cfg(test)]

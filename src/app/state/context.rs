@@ -112,9 +112,9 @@ impl App {
         }
     }
 
-    pub async fn new(internal_tx: mpsc::Sender<AppInternalEvent>) -> Self {
+    pub fn new(internal_tx: mpsc::Sender<AppInternalEvent>) -> Self {
         let mut app = Self::blank(internal_tx);
-        app.refresh_units(false).await;
+        app.refresh_units();
         app
     }
 

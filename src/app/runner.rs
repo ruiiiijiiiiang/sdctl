@@ -19,7 +19,7 @@ use crate::{
 pub async fn run_app() -> Result<()> {
     let mut tui = Tui::enter()?;
     let (tx, mut rx) = mpsc::channel(64);
-    let mut app = App::new(tx).await;
+    let mut app = App::new(tx);
     let mut reader = EventStream::new();
     let mut tick = interval(Duration::from_secs(2));
 
@@ -71,7 +71,9 @@ pub async fn run_app() -> Result<()> {
             }
 
             _ = tick.tick() => {
-                app.refresh_units(false).await;
+                if !app.unit_list.refreshing {
+                    app.refresh_units();
+                }
             }
         }
     }

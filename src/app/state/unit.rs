@@ -1,4 +1,4 @@
-use std::io::Result;
+use std::{collections::HashMap, io::Result};
 
 use ratatui::widgets::ListState;
 use tokio::spawn;
@@ -12,7 +12,7 @@ use crate::{
         AppInternalEvent, EditRequest, EditReview, PrivilegedAction, UnitAction, UnitActiveState,
         UnitEditMode, UnitEnablementState, UnitInfo, UnitLoadState, UnitScope,
     },
-    systemd::dbus::fetch_all_units,
+    systemd::dbus::fetch_units_from_scope,
 };
 
 #[derive(Default)]
@@ -27,6 +27,8 @@ pub struct UnitListState {
     pub load_filter: Option<UnitLoadState>,
     pub scope_filter: Option<UnitScope>,
     pub open_filter_menu: Option<FilterMenu>,
+    pub refreshing: bool,
+    pub refresh_pending: bool,
 }
 
 impl UnitListState {
@@ -73,25 +75,76 @@ impl App {
         self.file_view.search_match = None;
     }
 
-    pub async fn refresh_units(&mut self, is_manual: bool) {
-        self.is_loading = true;
+    pub fn refresh_units(&mut self) {
+        if self.unit_list.refreshing {
+            self.unit_list.refresh_pending = true;
+            return;
+        }
+        self.unit_list.refreshing = true;
         let tx = self.internal_tx.clone();
         spawn(async move {
-            match fetch_all_units().await {
-                Ok(units) => {
-                    let _ = tx
-                        .send(AppInternalEvent::UnitsLoaded(units, is_manual))
-                        .await;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(AppInternalEvent::Error(format!(
-                            "Failed to load units: {e}"
-                        )))
-                        .await;
+            let load_scope = |scope| {
+                let tx = tx.clone();
+                fetch_units_from_scope(scope, move |units, files_resolved| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(AppInternalEvent::UnitScopeUpdated {
+                            scope,
+                            units,
+                            files_resolved,
+                        })
+                        .await
+                        .is_ok()
+                    }
+                })
+            };
+            let (global, session) = tokio::join!(
+                load_scope(UnitScope::Global),
+                load_scope(UnitScope::Session),
+            );
+            let error = match (global, session) {
+                (Err(global), Err(session)) => Some(format!(
+                    "Failed to load system units ({global}) and user units ({session})"
+                )),
+                _ => None,
+            };
+            let _ = tx.send(AppInternalEvent::UnitRefreshFinished(error)).await;
+        });
+    }
+
+    pub fn update_unit_scope(
+        &mut self,
+        scope: UnitScope,
+        mut units: Vec<UnitInfo>,
+        files_resolved: bool,
+    ) {
+        if !files_resolved {
+            let previous: HashMap<_, _> = self
+                .unit_list
+                .units
+                .iter()
+                .filter(|unit| unit.scope == scope)
+                .map(|unit| ((unit.name.as_str(), &unit.path), unit))
+                .collect();
+            for unit in &mut units {
+                if let Some(old) = previous.get(&(unit.name.as_str(), &unit.path)) {
+                    unit.enablement_state = old.enablement_state;
+                    unit.fragment_path.clone_from(&old.fragment_path);
                 }
             }
-        });
+        }
+
+        self.unit_list.units.retain(|unit| unit.scope != scope);
+        match scope {
+            UnitScope::Global => {
+                self.unit_list.units.splice(..0, units);
+            }
+            UnitScope::Session => self.unit_list.units.extend(units),
+        }
+
+        if self.view_mode == ViewMode::UnitList {
+            self.update_filter(false);
+        }
     }
 
     pub fn matches_filter_value(selected: Option<&str>, actual: &str) -> bool {
@@ -307,5 +360,43 @@ mod tests {
             app.get_selected_unit().map(|unit| unit.name.as_str()),
             Some("beta.service")
         );
+    }
+
+    #[test]
+    fn scope_updates_keep_selection_and_previous_file_metadata_until_hydrated() {
+        let mut global = unit(
+            "shared.service",
+            "System service",
+            UnitLoadState::Loaded,
+            UnitActiveState::Active,
+            UnitEnablementState::Enabled,
+            "/test/unit/shared",
+        );
+        let mut session = global.clone();
+        session.scope = UnitScope::Session;
+        let mut app = test_app(vec![global.clone(), session]);
+        app.update_filter(true);
+        app.unit_list.select_index(Some(0));
+
+        let file_path = std::mem::take(&mut global.fragment_path);
+        global.enablement_state = UnitEnablementState::Unknown;
+        app.update_unit_scope(UnitScope::Global, vec![global.clone()], false);
+
+        let selected = app.get_selected_unit().unwrap();
+        assert_eq!(app.unit_list.units.len(), 2);
+        assert_eq!(app.unit_list.state.selected(), Some(0));
+        assert_eq!(selected.scope, UnitScope::Global);
+        assert_eq!(selected.fragment_path, file_path);
+        assert_eq!(selected.enablement_state, UnitEnablementState::Enabled);
+
+        global.enablement_state = UnitEnablementState::Disabled;
+        global.can_reload = true;
+        app.update_unit_scope(UnitScope::Global, vec![global], true);
+
+        let selected = app.get_selected_unit().unwrap();
+        assert_eq!(selected.scope, UnitScope::Global);
+        assert_eq!(selected.enablement_state, UnitEnablementState::Disabled);
+        assert!(selected.fragment_path.is_empty());
+        assert!(selected.can_reload);
     }
 }

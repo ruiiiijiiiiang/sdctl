@@ -107,7 +107,7 @@ pub fn draw_unit_list(frame: &mut Frame, app: &mut App, area: Rect) {
         app.unit_list.units.len()
     ));
 
-    if app.is_loading && app.unit_list.units.is_empty() {
+    if app.unit_list.refreshing && app.unit_list.units.is_empty() {
         frame.render_widget(
             Paragraph::new("Loading units...")
                 .centered()

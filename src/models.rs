@@ -73,17 +73,14 @@ impl UnitAction {
     }
 
     pub fn is_applicable_to(self, unit: &UnitInfo) -> bool {
-        if matches!(
-            (unit.load_state, unit.active_state, unit.enablement_state,),
-            (UnitLoadState::Unknown, _, _,)
-                | (_, UnitActiveState::Unknown, _,)
-                | (_, _, UnitEnablementState::Unknown,)
-        ) {
-            return true;
-        }
-
         if unit_is_masked(unit) {
             return self == Self::Unmask;
+        }
+
+        if unit.active_state == UnitActiveState::Unknown
+            || (unit.load_state == UnitLoadState::Unknown && self != Self::Reload)
+        {
+            return true;
         }
 
         match self {
@@ -117,7 +114,7 @@ impl UnitAction {
                     | UnitEnablementState::Linked
                     | UnitEnablementState::LinkedRuntime
             ),
-            Self::Mask => !unit_is_masked(unit),
+            Self::Mask => unit.enablement_state != UnitEnablementState::Unknown,
             Self::Unmask => unit_is_masked(unit),
         }
     }
@@ -155,7 +152,12 @@ pub enum AppInternalEvent {
     PtyOutput(String),
     PtyClosed,
     AuthResult(AttemptResult),
-    UnitsLoaded(Vec<UnitInfo>, bool),
+    UnitScopeUpdated {
+        scope: UnitScope,
+        units: Vec<UnitInfo>,
+        files_resolved: bool,
+    },
+    UnitRefreshFinished(Option<String>),
     LogsLoaded(Vec<String>, bool),
     LogLineReceived(String),
     FileLoaded(String, String),
@@ -530,6 +532,22 @@ mod tests {
         ] {
             assert!(action.is_applicable_to(&unknown));
         }
+    }
+
+    #[test]
+    fn active_unit_uses_known_runtime_state_while_metadata_loads() {
+        let mut active = unit(
+            UnitLoadState::Loaded,
+            UnitActiveState::Active,
+            UnitEnablementState::Unknown,
+        );
+        assert!(UnitAction::Stop.is_applicable_to(&active));
+        assert!(!UnitAction::Start.is_applicable_to(&active));
+        assert!(!UnitAction::Enable.is_applicable_to(&active));
+        assert!(!UnitAction::Reload.is_applicable_to(&active));
+
+        active.can_reload = true;
+        assert!(UnitAction::Reload.is_applicable_to(&active));
     }
 
     #[test]

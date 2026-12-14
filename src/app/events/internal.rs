@@ -2,33 +2,26 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     app::state::context::{App, ViewMode},
-    models::{AppInternalEvent, PrivilegedAction},
+    models::{AppInternalEvent, NotificationType, PrivilegedAction},
 };
 
 impl App {
     pub async fn handle_internal_event(&mut self, event: AppInternalEvent) {
         match event {
-            AppInternalEvent::UnitsLoaded(units, is_manual) => {
-                self.unit_list.units = units;
-                self.is_loading = false;
-                if self.view_mode == ViewMode::UnitList {
-                    self.update_filter(false);
-                } else {
-                    let n = self.unit_list.units.len();
-                    self.unit_list.filtered_indices.retain(|&i| i < n);
-                    if let Some(sel) = self.unit_list.state.selected()
-                        && sel >= self.unit_list.filtered_indices.len()
-                    {
-                        self.unit_list
-                            .state
-                            .select(self.unit_list.filtered_indices.len().checked_sub(1));
-                    }
+            AppInternalEvent::UnitScopeUpdated {
+                scope,
+                units,
+                files_resolved,
+            } => {
+                self.update_unit_scope(scope, units, files_resolved);
+            }
+            AppInternalEvent::UnitRefreshFinished(error) => {
+                self.unit_list.refreshing = false;
+                if let Some(error) = error {
+                    self.notify(error, NotificationType::Error);
                 }
-                if is_manual {
-                    self.notify(
-                        "Unit list refreshed".to_string(),
-                        crate::models::NotificationType::Success,
-                    );
+                if std::mem::take(&mut self.unit_list.refresh_pending) {
+                    self.refresh_units();
                 }
             }
             AppInternalEvent::LogsLoaded(logs, is_manual) => {
@@ -84,7 +77,7 @@ impl App {
                                 format!("{} {}", action.past_tense(), unit_name),
                                 crate::models::NotificationType::Success,
                             );
-                            self.refresh_units(false).await;
+                            self.refresh_units();
                         }
                         Some(PrivilegedAction::ApplyEdit { unit_name, .. }) => {
                             self.notify(
@@ -96,7 +89,7 @@ impl App {
                             self.file_view.content.clear();
                             self.file_view.path.clear();
                             self.file_view.scroll_y = 0;
-                            self.refresh_units(false).await;
+                            self.refresh_units();
                         }
                         None => {}
                     }
